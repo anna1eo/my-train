@@ -1,3 +1,185 @@
+name: Check train timetable (report only)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'
+      timezone: 'Europe/Kyiv'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Read repository files
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Compare both directions without publishing
+        shell: bash
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os, re, sys
+          from collections import defaultdict
+          from datetime import date, timedelta, datetime
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.robotparser import RobotFileParser
+          from zoneinfo import ZoneInfo
+
+          BASE = 'https://swrailway.gov.ua'
+          AGENT = 'MyTrainTimetableCheck'
+          ROUTES = {'out': ('Ворзель', 'Святошин', '92', '85'),
+                    'back': ('Святошин', 'Ворзель', '85', '92')}
+          ALL = set(range(7))
+          NAMES = ['нд','пн','вт','ср','чт','пт','сб']
+          TIME = r'(?:[01]\d|2[0-3]):[0-5]\d'
+          DAY = r'\d{4}-\d{2}-\d{2}'
+          def need(ok, label):
+              if not ok:
+                  raise ValueError(label)
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def get(url):
+              request = Request(url, headers={'User-Agent': AGENT+'/1.0',
+                                              'Accept': 'text/html, text/plain'})
+              with build_opener(NoRedirect).open(request, timeout=25) as r:
+                  need(r.status == 200, 'Неочікуваний статус відповіді')
+                  raw = r.read(3000001)
+                  need(0 < len(raw) <= 3000000, 'Порожня або завелика відповідь')
+                  encoding = r.headers.get_content_charset()
+                  for enc in dict.fromkeys([encoding, 'utf-8-sig', 'cp1251']):
+                      if enc:
+                          try:
+                              return raw.decode(enc)
+                          except (UnicodeError, LookupError):
+                              pass
+                  raise ValueError('Невідоме кодування')
+
+          def access():
+              text = get(BASE+'/robots.txt').lstrip('\ufeff')
+              lines = [line.partition('#')[0].strip().lower() for line in text.splitlines()]
+              need(any(s.startswith('user-agent:') for s in lines) and not re.search(r'<\s*(html|!doctype)',text,re.I),
+                   'Не вдалося перевірити robots.txt')
+              rules = RobotFileParser()
+              rules.parse(lines)
+              for key in ROUTES:
+                  url = source(key)
+                  need(rules.can_fetch(AGENT, url) and rules.can_fetch(AGENT,urlsplit(url).path),
+                       'Правила robots.txt не дозволяють перевірку')
+              return rules
+
+          def source(key):
+              _,_,a,b = ROUTES[key]
+              return BASE+'/timetable/eltrain/?sid1='+a+'&sid2='+b
+
+          class Rows(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.stack, self.rows = [], []
+              def handle_starttag(self, tag, attrs):
+                  if tag == 'tr':
+                      self.stack.append([])
+                  if tag in ('td','th','br') and self.stack:
+                      self.stack[-1].append(' ')
+              def handle_data(self, text):
+                  if self.stack:
+                      self.stack[-1].append(text)
+              def handle_endtag(self, tag):
+                  if tag == 'tr' and self.stack:
+                      self.rows.append(' '.join(''.join(self.stack.pop()).split()))
+
+          def days(s):
+              s = s.lower().strip()
+              if s == 'щоденно':
+                  return sorted(ALL)
+              m = re.fullmatch(r'(крім|по)\s+(.+)', s)
+              need(m, 'Невідомий графік руху')
+              labels = [t.strip().rstrip('.') for t in m[2].split(',')]
+              need(all(t in NAMES for t in labels), 'Невідомі дні руху')
+              values = {NAMES.index(t) for t in labels}
+              return sorted(ALL-values if m[1]=='крім' else values)
+
+          def parse(html, key):
+              a,b,_,_ = ROUTES[key]
+              parser = Rows()
+              parser.feed(html)
+              parser.close()
+              rows, notes = [], set()
+              for line in parser.rows:
+                  if not re.match(r'^\d{2,6}\b',line):
+                      continue
+                  if not re.search(TIME,line) and not re.search(DAY,line):
+                      continue
+                  num, _, body = line.partition(' ')
+                  msg = 'Невідомий формат рядка № '+num
+                  if re.match(r'^(?:\^?\{?\d+\}?|\*+)\s*',body):
+                      notes.add(num)
+                      body = re.sub(r'^(?:\^?\{?\d+\}?|\*+)\s*','',body)
+                  m = re.fullmatch(r'(щоденно|(?:крім|по)\s+(?:[а-яіїєґ]{2}\.?)(?:\s*,\s*[а-яіїєґ]{2}\.?)*?)\s+(.+)',body,re.I)
+                  need(m,msg)
+                  service, tail = days(m[1]),m[2]
+                  tail = re.sub(r'^з '+DAY+r' по '+DAY+r'\s+', '',tail)
+                  rev = r'(?:'+TIME+r'|[—–-])'
+                  match = re.fullmatch(r'(.+?)\s+'+rev+r'\s+'+a+r'\s+('+TIME+r')\s+('+TIME+r')\s+'+b+r'\s+'+rev+r'\s+.*?('+DAY+r')\s+('+DAY+r')',tail)
+                  need(match,msg+' / перевірте станції та строки дії')
+                  route, dep, arr, start, end = match.groups()
+                  route = re.sub(r'\s*\(Приміський\)', '',route,flags=re.I)
+                  route = re.sub(r'\s+[–—-]\s+',' — ',route)
+                  need(' — ' in route and len(route)<120 and not re.search(r'[<>|\x00-\x1f]', route),msg)
+                  rows.append(dict(number=num,departure=dep,arrival=arr,days=service,start=start,end=end,route=route))
+              need(rows, 'Не знайдено прямих рейсів потрібного напрямку')
+              return rows,notes
+
+          def index(rows,today):
+              result = defaultdict(dict)
+              for row in rows:
+                  num = row['number']
+                  need(isinstance(num,str) and re.fullmatch(r'\d{2,6}',num),'Некоректний номер')
+                  start,end = date.fromisoformat(row['start']),date.fromisoformat(row['end'])
+                  need(start<=end and end<=today+timedelta(days=1100),'Некоректні строки дії № '+num)
+                  dep,arr,route = row['departure'],row['arrival'],row['route']
+                  need(re.fullmatch(TIME,dep) and re.fullmatch(TIME,arr) and dep<arr and isinstance(route,str) and len(route)<120 and ' — ' in route, 'Некоректний рейс № '+num)
+                  service = row['days']
+                  need(service and all(type(n) is int and n in ALL for n in service),'Некоректні дні № '+num)
+                  day = max(today,start)
+                  while day<=end:
+                      if (day.weekday()+1)%7 in service:
+                          val = (dep,arr,route)
+                          need(result[day].get(num,val)==val,'Суперечливі рейси № '+num+' на '+str(day))
+                          result[day][num]=val
+                      day += timedelta(days=1)
+              return result
+
+          def compare(old,new,today):
+              left,right = index(old,today),index(new,today)
+              need(right,'Немає чинних рейсів у джерелі')
+              diff = defaultdict(list)
+              for day in sorted(left.keys() | right.keys()):
+                  a,b = left.get(day,{}),right.get(day,{})
+                  for num in sorted(a.keys() | b.keys()):
+                      if a.get(num)!=b.get(num):
+                          diff[(num,a.get(num),b.get(num))].append(day)
+              def fmt(v):
+                  return '—' if v is None else v[0]+' → '+v[1]+' · '+v[2]
+              details = []
+              for (num,prev,now),dates in diff.items():
+                  span = str(dates[0])+(' – '+str(dates[-1]) if len(dates)>1 else '')
+                  details.append([num,span+' ('+str(len(dates))+' дн.)',fmt(prev),fmt(now)])
+              return details, len(left.get(today,{})),len(right.get(today,{}))
+
+          def safe(s):
+              return re.sub(r'[^\w .,:()–—→№/+-]', ' ',str(s))[:240]
+
+          def run():
+              today = datetime.now(ZoneInfo('Europe/Kyiv')).date()
+              report = ['## Перевірка розкладу · '+str(today),
+                        'Лише звіт. Розклад і сайт не змінено.']
               failed = False
               try:
                   current = json.loads(Path('timetable.json').read_text(encoding='utf-8-sig'))
