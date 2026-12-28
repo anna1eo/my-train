@@ -1,0 +1,40 @@
+              failed = False
+              try:
+                  current = json.loads(Path('timetable.json').read_text(encoding='utf-8-sig'))
+                  rules = access()
+                  for key,(a,b,_,_) in ROUTES.items():
+                      report += ['', '### '+a+' → '+b]
+                      try:
+                          if key=='back':
+                              import time
+                              time.sleep(max(2, rules.crawl_delay(AGENT) or 0))
+                          rows,notes = parse(get(source(key)),key)
+                          changes,old,new = compare(current[key],rows,today)
+                          report.append(f'Рейсів сьогодні: у файлі — {old}, на сайті — {new}.')
+                          if notes:
+                              report.append('Є примітки до рейсів № '+', '.join(sorted(notes))+'. Перевірте винятки вручну.')
+                          if not changes:
+                              report.append('Розбіжностей у розкладі від сьогодні не знайдено.')
+                          else:
+                              report += ['','| № | Перша й остання дата, кількість днів | У файлі | На сайті |','|---|---|---|---|']
+                              for row in changes[:120]:
+                                  report.append('| '+' | '.join(map(safe,row))+' |')
+                              if len(changes)>120:
+                                  report.append('Показано перші 120 з '+str(len(changes))+' груп змін.')
+                              report += ['','Потрібна ручна перевірка. Різниця не означає скасування рейсу.']
+                      except Exception as exc:
+                          failed = True
+                          report.append('Не вдалося перевірити: '+safe(exc))
+              except Exception as exc:
+                  failed = True
+                  report.append('Не вдалося перевірити: '+safe(exc))
+              if failed:
+                  report += ['','**Перевірка неповна. Не використовуйте звіт для оновлення розкладу.**']
+              text = '\n'.join(report)+'\n'
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as output:
+                  output.write(text)
+              return 1 if failed else 0
+
+          if __name__=='__main__':
+              sys.exit(run())
+          PYTHON
